@@ -1,0 +1,95 @@
+# Every push and pull request: unit tests, image builds, IaC checks, manifest builds, secret scan.
+# Nothing here touches GCP: it needs no cloud credentials and costs nothing.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  service-tests:
+    name: tests / ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [alert-function, farm-analytics, farm-registry, irrigation-controller,
+                  partition-manager, sensor-registry, telemetry-ingestion]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/${{ matrix.service }}/requirements.txt
+      - run: PYTHON=python tools/test_service.sh ${{ matrix.service }}
+
+  flink-job:
+    name: tests / flink-job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+      - run: mvn -B -q verify
+        working-directory: services/flink-job
+
+  images:
+    name: image / ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [farm-registry, sensor-registry, irrigation-controller, telemetry-ingestion,
+                  farm-analytics, partition-manager, sensor-store]
+    steps:
+      - uses: actions/checkout@v5
+      # Same command as tools/build_push.sh, without the push.
+      - run: docker build -f services/${{ matrix.service }}/Dockerfile -t ${{ matrix.service }}:ci .
+
+  terraform:
+    name: terraform / ${{ matrix.stack }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: [bootstrap, foundation, kafka, serverless, cluster, platform]
+    env:
+      TF: docker run --rm -v ${{ github.workspace }}:/w -w /w/infra/${{ matrix.stack }} hashicorp/terraform:1.9.8
+    steps:
+      - uses: actions/checkout@v5
+      - run: $TF fmt -check -recursive -diff
+      - run: $TF init -backend=false -input=false
+      - run: $TF validate
+
+  manifests:
+    name: kustomize build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          for overlay in k8s/gke k8s/local; do
+            kubectl kustomize "$overlay" > /dev/null
+            echo "$overlay: $(kubectl kustomize "$overlay" | grep -c '^kind:') objects"
+          done
+
+  secret-scan:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # scan the whole history, not just the last commit
+      - run: docker run --rm -v ${{ github.workspace }}:/repo ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --no-banner

@@ -44,3 +44,4 @@ gen/
 # --- Local service data ---
 data/
 membership.json
+.venvs/
